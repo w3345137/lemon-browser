@@ -1,5 +1,62 @@
 import SwiftUI
 import WebKit
+import Network
+import SystemConfiguration
+
+/// WebKit can resolve and connect directly even when CFNetwork reports a manual proxy.
+@MainActor
+private final class SystemWebProxy {
+    static let shared = SystemWebProxy()
+    private let stores = NSHashTable<WKWebsiteDataStore>.weakObjects()
+    private var observer: SCDynamicStore?
+
+    private init() {
+        observer = SCDynamicStoreCreate(nil, "Lemon system proxy" as CFString, { _, _, _ in
+            Task { @MainActor in SystemWebProxy.shared.refresh() }
+        }, nil)
+        if let observer {
+            SCDynamicStoreSetNotificationKeys(observer, ["State:/Network/Global/Proxies"] as CFArray, nil)
+            SCDynamicStoreSetDispatchQueue(observer, .main)
+        }
+    }
+
+    func register(_ store: WKWebsiteDataStore) {
+        guard !stores.contains(store) else { return }
+        stores.add(store)
+        store.proxyConfigurations = configurations()
+    }
+
+    private func refresh() {
+        let proxies = configurations()
+        for store in stores.allObjects { store.proxyConfigurations = proxies }
+    }
+
+    private func configurations() -> [ProxyConfiguration] {
+        guard let s = SCDynamicStoreCopyProxies(nil) as? [String:Any],
+              s["ProxyAutoConfigEnable"] as? Int != 1, s["ProxyAutoDiscoveryEnable"] as? Int != 1 else { return [] }
+        func endpoint(_ kind: String) -> NWEndpoint? {
+            guard s[kind + "Enable"] as? Int == 1, let host = s[kind + "Proxy"] as? String,
+                  !host.isEmpty, let number = s[kind + "Port"] as? Int,
+                  let raw = UInt16(exactly:number), raw > 0, let port = NWEndpoint.Port(rawValue:raw) else { return nil }
+            return .hostPort(host:.init(host),port:port)
+        }
+        let http = endpoint("HTTP"), https = endpoint("HTTPS")
+        var proxy: ProxyConfiguration
+        if let https, http == https {
+            proxy = ProxyConfiguration(httpCONNECTProxy:https)
+        } else if http == nil, https == nil, let socks = endpoint("SOCKS") {
+            proxy = ProxyConfiguration(socksv5Proxy:socks)
+        } else {
+            // Mixed per-scheme settings and PAC require WebKit's system resolver.
+            return []
+        }
+        var exclusions = s["ExceptionsList"] as? [String] ?? []
+        if s["ExcludeSimpleHostnames"] as? Int == 1 { exclusions.append("<local>") }
+        proxy.excludedDomains = exclusions
+        return [proxy]
+    }
+}
+
 
 enum WebKitFactory {
     /// Capture only the Enter used to confirm an IME composition. The isolated
@@ -76,6 +133,7 @@ enum WebKitFactory {
     static func makeConfiguration(isPrivate: Bool, dataStore: WKWebsiteDataStore? = nil) -> WKWebViewConfiguration {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = dataStore ?? (isPrivate ? .nonPersistent() : .default())
+        SystemWebProxy.shared.register(configuration.websiteDataStore)
         MicrosoftLoginResourcePolicy.configure(configuration)
         configuration.applicationNameForUserAgent = SafariIdentity.applicationName
         configuration.defaultWebpagePreferences.preferredContentMode = .desktop
