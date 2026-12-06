@@ -299,7 +299,9 @@ final class WebViewStackContainer: NSView {
             addSubview(webView)
         }
         webView.frame = bounds
-        webView.isHidden = id != selectedID
+        let isHidden = id != selectedID
+        if isHidden { relinquishKeyboardFocus(in: webView) }
+        webView.isHidden = isHidden
     }
 
     /// NSCollectionView 在点击页签后会继续持有键盘焦点。等 SwiftUI/AppKit
@@ -363,6 +365,14 @@ final class WebViewStackContainer: NSView {
         }
     }
 
+    private func relinquishKeyboardFocus(in webView: WKWebView) {
+        guard let window, let responder = window.firstResponder as? NSView,
+              responder === webView || responder.isDescendant(of: webView) else { return }
+        // WebKit releases Secure Event Input when its responder resigns.
+        // Do that while the view is still attached and eligible for focus.
+        window.makeFirstResponder(nil)
+    }
+
     private func removeWebView(id: UUID) {
         fullscreenObservers[id]?.invalidate()
         fullscreenObservers.removeValue(forKey: id)
@@ -370,6 +380,7 @@ final class WebViewStackContainer: NSView {
         // 正在全屏时由 WebKit 管理层级；关闭流程会先退出全屏，回到普通状态后
         // WebKit 自行清理占位视图。这里绝不能从全屏窗口强行拔出 WebView。
         if webView.fullscreenState == .notInFullscreen, webView.superview === self {
+            relinquishKeyboardFocus(in: webView)
             webView.removeFromSuperview()
         }
     }

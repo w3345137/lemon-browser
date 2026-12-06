@@ -21,7 +21,13 @@ final class ContentBlocker {
 }
 
 final class FocusProbe: NSView {
+    var onResign: (() -> Void)?
     override var acceptsFirstResponder: Bool { true }
+
+    override func resignFirstResponder() -> Bool {
+        onResign?()
+        return super.resignFirstResponder()
+    }
 }
 
 @main
@@ -165,6 +171,25 @@ enum TestWebViewStack {
         precondition(editingResponder === addressField || editingResponder === addressField.currentEditor(),
             "text editing focus was stolen on window activation")
         probe.removeFromSuperview()
+
+        // A tab can change without requesting page focus (for example when
+        // the next selection is the start page). The outgoing responder must
+        // resign while its WKWebView is still visible and attached.
+        second.addSubview(probe)
+        precondition(window.makeFirstResponder(probe))
+        var resignedWhileVisible = false
+        probe.onResign = { resignedWhileVisible = !second.isHidden && second.window === window }
+        container.sync(entries: entries, selectedID: firstID)
+        precondition(resignedWhileVisible && window.firstResponder !== probe,
+            "outgoing page kept keyboard focus after being hidden")
+        precondition(first.superview === container && second.superview === container)
+        container.sync(entries: entries, selectedID: secondID, focusRequestID: UUID())
+        precondition(waitFor(1) { window.firstResponder === probe })
+        resignedWhileVisible = false
+        container.sync(entries: [entries[0]], selectedID: firstID)
+        precondition(resignedWhileVisible && second.superview == nil,
+            "closing the selected page must release focus before detaching it")
+        container.sync(entries: entries, selectedID: secondID)
 
         // 检查器已迁移到公开 API（isInspectable），不再随标签切换管理检查器窗口。
         container.sync(
