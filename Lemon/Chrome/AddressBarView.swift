@@ -24,7 +24,6 @@ private struct AddressBarContent: View {
     @ObservedObject private var downloads: DownloadStore
     var addressFocused: FocusState<Bool>.Binding
     @State private var showingHistory = false
-    @State private var showingDownloads = false
     @State private var showingSiteInfo = false
     @State private var lastReloadClick = Date.distantPast
 
@@ -64,7 +63,7 @@ private struct AddressBarContent: View {
                 HistoryPanel(state: state)
             }
 
-            Button { showingDownloads.toggle() } label: {
+            Button { state.isDownloadsPopoverPresented.toggle() } label: {
                 DownloadToolbarIcon(
                     isActive: downloads.hasActiveDownloads,
                     progress: downloads.activeProgress
@@ -72,7 +71,7 @@ private struct AddressBarContent: View {
             }
             .buttonStyle(ToolbarIconButtonStyle())
             .help(downloads.hasActiveDownloads ? "下载中" : "下载")
-            .popover(isPresented: $showingDownloads, arrowEdge: .top) {
+            .popover(isPresented: $state.isDownloadsPopoverPresented, arrowEdge: .top) {
                 DownloadsPanel(state: state)
             }
 

@@ -161,12 +161,15 @@ while IFS= read -r source; do
     */SessionImportServer.swift|*/SessionImportRequestPolicy.swift|*/PasswordCSVImporter.swift|*/WangfeiPlaybackBridge.swift) continue ;;
   esac
   PROFILE_HARNESS+=("$project_root/$source")
-done < <(cd "$project_root" && rg --files Lemon -g '*.swift' | sort)
+done < <(cd "$project_root" && find Lemon -type f -name '*.swift' | sort)
 run_test TestCleanProfileIntegration -DAPP_STORE -DLEMON_PROFILE_TEST \
   "$project_root/Scripts/TestCleanProfileIntegration.swift" "${PROFILE_HARNESS[@]}"
 
 run_test TestTabInteraction -DAPP_STORE -DLEMON_PROFILE_TEST \
   "$project_root/Scripts/TestTabInteraction.swift" "${PROFILE_HARNESS[@]}"
+
+run_test TestAttachmentDownloadPolicy -DAPP_STORE -DLEMON_PROFILE_TEST \
+  "$project_root/Scripts/TestAttachmentDownloadPolicy.swift" "${PROFILE_HARNESS[@]}"
 
 run_test TestBookmarkFolderLayout \
   "$project_root/Scripts/TestBookmarkFolderLayout.swift" \

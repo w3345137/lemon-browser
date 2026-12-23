@@ -46,6 +46,7 @@ final class BrowserWindowState: NSObject, ObservableObject {
     @Published var sidebarTab: SidebarTab = .bookmarks
     @Published var closedTabs: [ClosedTabSnapshot] = []
     @Published var isBookmarkSavePopoverPresented = false
+    @Published var isDownloadsPopoverPresented = false
     @Published var credentialNotice: String?
     private var fillRequestID = UUID()
 
@@ -76,7 +77,7 @@ final class BrowserWindowState: NSObject, ObservableObject {
     /// 不额外留下一个起始页。
     private var adoptsFirstIncomingURL = false
 
-    init(isPrivate: Bool = false, isDemo: Bool = false) {
+    init(isPrivate: Bool = false, isDemo: Bool = false, downloadsFolder: URL? = nil) {
         let ephemeral = isPrivate || isDemo
         let dataStore: WKWebsiteDataStore = ephemeral ? .nonPersistent() : .default()
         self.websiteDataStore = dataStore
@@ -89,7 +90,7 @@ final class BrowserWindowState: NSObject, ObservableObject {
         self.history = isDemo ? HistoryStore(isPrivate: isPrivate, inMemory: true)
             : (isPrivate ? HistoryStore(isPrivate: true) : .shared)
         self.startPage = ephemeral ? StartPageStore(inMemory: true) : .shared
-        self.downloads = ephemeral ? DownloadStore(persistent: false, dataStore: dataStore) : .shared
+        self.downloads = ephemeral ? DownloadStore(persistent: false, downloadsFolder: downloadsFolder, dataStore: dataStore) : .shared
         let restoredTabs: [BrowserTab]
         let restoredSelectedIndex: Int
         let restoredClosedTabs: [ClosedTabSnapshot]
@@ -501,6 +502,42 @@ final class BrowserWindowState: NSObject, ObservableObject {
     func tabDidFinishNavigation(_ tab: BrowserTab) {
         persistSession()
         tryAutomaticCredentialFill(tab)
+    }
+
+    /// 导航直接转为下载时的窗口收尾：弹出下载面板给用户即时反馈；
+    /// 若该标签页从未提交过任何页面（地址栏新开、外部链接、target=_blank 弹窗），
+    /// 自动关闭空标签且不写入“最近关闭的标签页”（若是唯一标签则退回起始页）。
+    func tabDidStartDownload(_ tab: BrowserTab) {
+        if selectedTabID == tab.id {
+            isDownloadsPopoverPresented = true
+        }
+        guard !tab.isPinned, !tab.hasCommittedDocument,
+              let index = tabs.firstIndex(where: { $0.id == tab.id }) else { return }
+        if tabs.count > 1 {
+            closeTransientTabWithoutHistory(at: index)
+        } else {
+            tab.resetToStartPageAfterDownload()
+            isAddressEditing = false
+            syncAddressBar()
+            persistSession()
+        }
+    }
+
+    private func closeTransientTabWithoutHistory(at index: Int) {
+        let tab = tabs[index]
+        let wasSelected = selectedTabID == tab.id
+        if pendingSelectionID == tab.id { pendingSelectionID = nil }
+        tab.tearDown()
+        tabs.remove(at: index)
+        if wasSelected {
+            let fallbackIndex = TabCloseSelectionPolicy.fallbackIndex(
+                closedIndex: index,
+                remainingCount: tabs.count
+            )
+            select(tabs[fallbackIndex].id)
+        } else {
+            persistSession()
+        }
     }
 
     private var automaticFillInFlight = Set<UUID>()

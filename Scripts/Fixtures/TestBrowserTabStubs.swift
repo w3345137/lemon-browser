@@ -112,6 +112,10 @@ final class BrowserWindowState: NSObject {
     }
     func closeTab(_ id: UUID) {}
     func tabDidFinishNavigation(_ tab: BrowserTab) {}
+    var startedDownloadTabIDs: [UUID] = []
+    func tabDidStartDownload(_ tab: BrowserTab) {
+        startedDownloadTabIDs.append(tab.id)
+    }
     func tryAutomaticCredentialFill(_ tab: BrowserTab) {}
     func offerToSaveCredential(scope: String, username: String, password: String) {
         offeredCredentials.append((scope, username))

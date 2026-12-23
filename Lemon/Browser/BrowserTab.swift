@@ -124,6 +124,26 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable {
         !isStartPage && url != nil
     }
 
+    var hasCommittedDocument: Bool {
+        webView?.backForwardList.currentItem != nil
+    }
+
+    func resetToStartPageAfterDownload() {
+        dismissPageDialog()
+        dismissSlowPageNotice()
+        failedRequest = nil
+        pendingRequest = nil
+        recoveryRequest = nil
+        mainFrameMIMEType = nil
+        navigationError = nil
+        isContentBlocked = false
+        isStartPage = true
+        url = nil
+        title = "起始页面"
+        favicon = nil
+        releaseWebView()
+    }
+
     func goBack() {
         webView?.goBack()
     }
@@ -137,6 +157,7 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable {
     private var failedRequest: URLRequest?
     private var provisionalNavigation: WKNavigation?
     private var recoveryRequest: URLRequest?
+    private var mainFrameMIMEType: String?
     private var slowPageWork: DispatchWorkItem?
     private var slowPageEpoch = UUID()
     private var slowPageDeadline = Date.distantPast
@@ -184,7 +205,8 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable {
 
     private func checkSlowPage(revision: UUID) {
         guard navigationRevision == revision, !loadingWasStopped, !webContentDidCrash,
-              navigationError == nil, let view = webView else { return }
+              navigationError == nil, Self.supportsSlowPageInspection(mimeType: mainFrameMIMEType),
+              let view = webView else { return }
         let epoch = slowPageEpoch
         var receivedResult = false
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self, weak view] in
@@ -760,6 +782,43 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable {
         return error.domain == "WebKitErrorDomain" && error.code == 104
     }
 
+    /// WebKit 在代理决定 `.download` 或 `.cancel`（如附件下载、外链协议跳转）后，
+    /// 会以 WebKitErrorDomain 102（Frame load interrupted）结束试探性导航，
+    /// 属于策略切换而非页面故障，不应显示加载失败页。
+    static func isPolicyInterruptedError(_ error: Error) -> Bool {
+        let error = error as NSError
+        return error.domain == "WebKitErrorDomain" && error.code == 102
+    }
+
+    /// 按 RFC 6266 识别 `Content-Disposition: attachment`；不误伤 `inline; filename="attachment.pdf"`。
+    static func isAttachmentDisposition(_ headerValue: String?) -> Bool {
+        guard let headerValue else { return false }
+        let dispositionType = headerValue
+            .split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false)
+            .first?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return dispositionType == "attachment"
+    }
+
+    /// `WKNavigationResponse.canShowMIMEType` 只检查 MIME 类型，不检查 `Content-Disposition`。
+    /// 服务端明确指定 `attachment` 时必须转为下载，避免 PDF 等可预览类型显示白屏。
+    static func shouldDownload(response: URLResponse, canShowMIMEType: Bool) -> Bool {
+        if !canShowMIMEType { return true }
+        if let http = response as? HTTPURLResponse,
+           isAttachmentDisposition(http.value(forHTTPHeaderField: "Content-Disposition")) {
+            return true
+        }
+        return false
+    }
+
+    /// 慢页内容脚本检查仅适用于 HTML/XHTML 文档；内联 PDF、图片和媒体文档无法执行 DOM 检查。
+    static func supportsSlowPageInspection(mimeType: String?) -> Bool {
+        guard let mime = mimeType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !mime.isEmpty else { return true }
+        return mime == "text/html" || mime == "application/xhtml+xml"
+    }
+
     static func sameContentBlockingOrigin(_ first: URL, _ second: URL) -> Bool {
         func port(_ url: URL) -> Int? { url.port ?? (url.scheme == "https" ? 443 : 80) }
         return first.scheme?.lowercased() == second.scheme?.lowercased()
@@ -950,6 +1009,7 @@ extension BrowserTab: WKNavigationDelegate {
         failedRequest = nil
         navigationError = nil
         isContentBlocked = false
+        mainFrameMIMEType = nil
         navigationRevision = UUID()
         resetCredentialFrames()
         dismissSlowPageNotice()
@@ -1025,7 +1085,13 @@ extension BrowserTab: WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        if navigation === provisionalNavigation, (error as NSError).code != NSURLErrorCancelled {
+        if Self.isPolicyInterruptedError(error) {
+            if navigation === provisionalNavigation {
+                dismissSlowPageNotice()
+                pendingRequest = nil
+                recoveryRequest = nil
+            }
+        } else if navigation === provisionalNavigation, (error as NSError).code != NSURLErrorCancelled {
             dismissSlowPageNotice()
             navigationError = error.localizedDescription
             isContentBlocked = Self.isContentBlockerError(error)
@@ -1039,7 +1105,13 @@ extension BrowserTab: WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        if navigation === provisionalNavigation, (error as NSError).code != NSURLErrorCancelled {
+        if Self.isPolicyInterruptedError(error) {
+            if navigation === provisionalNavigation {
+                dismissSlowPageNotice()
+                pendingRequest = nil
+                recoveryRequest = nil
+            }
+        } else if navigation === provisionalNavigation, (error as NSError).code != NSURLErrorCancelled {
             dismissSlowPageNotice()
             failedRequest = pendingRequest
             navigationError = error.localizedDescription
@@ -1085,15 +1157,34 @@ extension BrowserTab: WKNavigationDelegate {
         if navigationResponse.isForMainFrame {
             validateContentBlockingBypass(for: navigationResponse.response.url)
         }
-        return navigationResponse.canShowMIMEType ? .allow : .download
+        if Self.shouldDownload(
+            response: navigationResponse.response,
+            canShowMIMEType: navigationResponse.canShowMIMEType
+        ) {
+            if navigationResponse.isForMainFrame {
+                dismissSlowPageNotice()
+            }
+            return .download
+        }
+        if navigationResponse.isForMainFrame {
+            mainFrameMIMEType = navigationResponse.response.mimeType
+            if !Self.supportsSlowPageInspection(mimeType: mainFrameMIMEType) {
+                dismissSlowPageNotice()
+            }
+        }
+        return .allow
     }
 
     func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        dismissSlowPageNotice()
         download.delegate = windowState?.downloads
+        windowState?.tabDidStartDownload(self)
     }
 
     func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+        dismissSlowPageNotice()
         download.delegate = windowState?.downloads
+        windowState?.tabDidStartDownload(self)
     }
 }
 
