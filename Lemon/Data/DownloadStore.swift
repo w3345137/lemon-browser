@@ -5,9 +5,16 @@ import WebKit
 
 @MainActor
 final class DownloadStore: NSObject, ObservableObject {
+    struct CompletedDownloadEvent: Equatable {
+        let id: UUID
+        let item: DownloadItem
+        let ownerWindowID: String?
+    }
+
     static let shared = DownloadStore(persistent: true)
 
     @Published private(set) var items: [DownloadItem] = []
+    @Published private(set) var latestCompletedDownload: CompletedDownloadEvent?
 
     private let persistent: Bool
     private let sessionDataStore: WKWebsiteDataStore?
@@ -15,6 +22,8 @@ final class DownloadStore: NSObject, ObservableObject {
     private let resumeFolder: URL
     private var activeDownloads: [UUID: WKDownload] = [:]
     private var downloadIDs: [ObjectIdentifier: UUID] = [:]
+    private var downloadOwnerWindowIDs: [ObjectIdentifier: String] = [:]
+    private var itemOwnerWindowIDs: [UUID: String] = [:]
     private var progressObservers: [UUID: NSKeyValueObservation] = [:]
     private var resumeHost: WKWebView?
     private var didRequestNotification = false
@@ -53,10 +62,20 @@ final class DownloadStore: NSObject, ObservableObject {
         return min(1, max(0, Double(received) / Double(total)))
     }
 
-    func retry(_ item: DownloadItem, allowResume: Bool = true) {
+    func register(_ download: WKDownload, ownerWindowID: String?) {
+        download.delegate = self
+        if let ownerWindowID {
+            downloadOwnerWindowIDs[ObjectIdentifier(download)] = ownerWindowID
+        }
+    }
+
+    func retry(_ item: DownloadItem, allowResume: Bool = true, ownerWindowID: String? = nil) {
         guard let item = items.first(where: { $0.id == item.id }),
               item.state == .failed || item.state == .paused,
               pendingRetries.insert(item.id).inserted else { return }
+        if let ownerWindowID {
+            itemOwnerWindowIDs[item.id] = ownerWindowID
+        }
         let host = resumeWebView()
         update(item.id) { $0.state = .starting; $0.errorDescription = nil }
         persist()
@@ -228,6 +247,9 @@ final class DownloadStore: NSObject, ObservableObject {
         }
         let existingID = downloadIDs[ObjectIdentifier(download)]
         let id = existingID ?? UUID()
+        if let ownerWindowID = downloadOwnerWindowIDs.removeValue(forKey: ObjectIdentifier(download)) {
+            itemOwnerWindowIDs[id] = ownerWindowID
+        }
         let partial = folder.appendingPathComponent(".lemon-\(UUID().uuidString).download")
         let encoding = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Encoding")
         let validatesLength = encoding == nil || encoding?.lowercased() == "identity"
@@ -297,6 +319,14 @@ final class DownloadStore: NSObject, ObservableObject {
                 $0.errorDescription = nil
             }
             persist()
+            if let completed = items.first(where: { $0.id == id }) {
+                let ownerWindowID = itemOwnerWindowIDs.removeValue(forKey: id)
+                latestCompletedDownload = CompletedDownloadEvent(
+                    id: UUID(),
+                    item: completed,
+                    ownerWindowID: ownerWindowID
+                )
+            }
             notifyFinished(id: id)
         } catch {
             // 尺寸不符的成品没有可用续传数据，保留会误导用户，直接清理后允许重试。
@@ -352,6 +382,7 @@ final class DownloadStore: NSObject, ObservableObject {
     private func detach(_ id: UUID) {
         if let download = activeDownloads.removeValue(forKey: id) {
             downloadIDs.removeValue(forKey: ObjectIdentifier(download))
+            downloadOwnerWindowIDs.removeValue(forKey: ObjectIdentifier(download))
         }
         progressObservers[id] = nil
         maybeReleaseResumeHost()

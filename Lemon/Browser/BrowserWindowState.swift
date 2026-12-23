@@ -45,8 +45,15 @@ final class BrowserWindowState: NSObject, ObservableObject {
     @Published var findQuery = ""
     @Published var sidebarTab: SidebarTab = .bookmarks
     @Published var closedTabs: [ClosedTabSnapshot] = []
+    enum DownloadsPopoverMode: Equatable {
+        case panel
+        case completedToast(DownloadItem)
+    }
+
+    static var completedDownloadToastDuration: TimeInterval = 5
+
     @Published var isBookmarkSavePopoverPresented = false
-    @Published var isDownloadsPopoverPresented = false
+    @Published var downloadsPopoverMode: DownloadsPopoverMode?
     @Published var credentialNotice: String?
     private var fillRequestID = UUID()
 
@@ -70,6 +77,8 @@ final class BrowserWindowState: NSObject, ObservableObject {
 
     private var contentBlockerObserver: NSObjectProtocol?
     private var terminateObserver: NSObjectProtocol?
+    private var downloadCompletionCancellable: AnyCancellable?
+    private var downloadToastDismissWorkItem: DispatchWorkItem?
     private var persistWorkItem: DispatchWorkItem?
     private var pendingSelectionID: BrowserTab.ID?
     private var pendingCloseTabIDs: Set<BrowserTab.ID> = []
@@ -188,6 +197,7 @@ final class BrowserWindowState: NSObject, ObservableObject {
         }
         observeContentBlocker()
         observeTermination()
+        observeCompletedDownloads()
         persistSession()
     }
 
@@ -504,13 +514,16 @@ final class BrowserWindowState: NSObject, ObservableObject {
         tryAutomaticCredentialFill(tab)
     }
 
-    /// 导航直接转为下载时的窗口收尾：弹出下载面板给用户即时反馈；
+    func registerDownload(_ download: WKDownload, from tab: BrowserTab) {
+        downloads.register(download, ownerWindowID: windowSessionID)
+        tabDidStartDownload(tab)
+    }
+
+    /// 导航直接转为下载时的窗口收尾：
     /// 若该标签页从未提交过任何页面（地址栏新开、外部链接、target=_blank 弹窗），
     /// 自动关闭空标签且不写入“最近关闭的标签页”（若是唯一标签则退回起始页）。
+    /// 下载完成后在工具栏下载图标处弹出完成小提示。
     func tabDidStartDownload(_ tab: BrowserTab) {
-        if selectedTabID == tab.id {
-            isDownloadsPopoverPresented = true
-        }
         guard !tab.isPinned, !tab.hasCommittedDocument,
               let index = tabs.firstIndex(where: { $0.id == tab.id }) else { return }
         if tabs.count > 1 {
@@ -521,6 +534,67 @@ final class BrowserWindowState: NSObject, ObservableObject {
             syncAddressBar()
             persistSession()
         }
+    }
+
+    func toggleDownloadsPopover() {
+        cancelCompletedDownloadToastDismiss()
+        switch downloadsPopoverMode {
+        case .panel:
+            downloadsPopoverMode = nil
+        case .completedToast, nil:
+            downloadsPopoverMode = .panel
+        }
+    }
+
+    func showDownloadsPopoverPanel() {
+        cancelCompletedDownloadToastDismiss()
+        downloadsPopoverMode = .panel
+    }
+
+    func dismissDownloadsPopover() {
+        cancelCompletedDownloadToastDismiss()
+        downloadsPopoverMode = nil
+    }
+
+    private func presentCompletedDownloadToast(_ item: DownloadItem) {
+        // 用户已经主动打开完整下载面板时，不打断当前列表视图。
+        if case .panel = downloadsPopoverMode { return }
+        cancelCompletedDownloadToastDismiss()
+        downloadsPopoverMode = .completedToast(item)
+        let shownID = item.id
+        let work = DispatchWorkItem { [weak self] in
+            guard let self,
+                  case let .completedToast(current) = self.downloadsPopoverMode,
+                  current.id == shownID else { return }
+            self.downloadsPopoverMode = nil
+            self.downloadToastDismissWorkItem = nil
+        }
+        downloadToastDismissWorkItem = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + Self.completedDownloadToastDuration,
+            execute: work
+        )
+    }
+
+    private func cancelCompletedDownloadToastDismiss() {
+        downloadToastDismissWorkItem?.cancel()
+        downloadToastDismissWorkItem = nil
+    }
+
+    private func observeCompletedDownloads() {
+        downloadCompletionCancellable = downloads.$latestCompletedDownload
+            .dropFirst()
+            .compactMap { $0 }
+            .sink { [weak self] event in
+                guard let self else { return }
+                if let ownerWindowID = event.ownerWindowID {
+                    guard ownerWindowID == self.windowSessionID else { return }
+                } else {
+                    // 应用重启后恢复/重试的下载没有原窗口归属，仅交给当前有效窗口展示。
+                    guard Self.activeDownloads[self.windowSessionID] != nil else { return }
+                }
+                self.presentCompletedDownloadToast(event.item)
+            }
     }
 
     private func closeTransientTabWithoutHistory(at index: Int) {
@@ -975,6 +1049,8 @@ final class BrowserWindowState: NSObject, ObservableObject {
     /// 退出全屏，避免 WebContent 进程异步退出期间继续出声、全屏窗口滞留。
     func handleWindowWillClose() {
         cancelCredentialFill()
+        cancelCompletedDownloadToastDismiss()
+        downloadCompletionCancellable = nil
         persistSession(immediately: true)
         tabs.forEach { $0.tearDown() }
         Self.activeDownloads.removeValue(forKey: windowSessionID)

@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import SwiftUI
 import WebKit
 
 /// 覆盖 Content-Disposition: attachment（含可内联的 PDF/文本、隐藏 iframe、UTF-8 文件名）、
@@ -127,6 +128,7 @@ struct TestAttachmentDownloadPolicy {
         defer { try? FileManager.default.removeItem(at: downloadDir) }
 
         BrowserTab.slowPageDelay = 0.25
+        BrowserWindowState.completedDownloadToastDuration = 0.4
 
         // 场景 A：地址栏/外链新标签打开带 Content-Disposition: attachment 的 PDF
         let state = BrowserWindowState(isDemo: true, downloadsFolder: downloadDir)
@@ -139,32 +141,59 @@ struct TestAttachmentDownloadPolicy {
         wait("attachment PDF downloads and transient tab closes") {
             state.downloads.items.first?.state == .completed && state.tabs.count == 1
         }
-        precondition(state.isDownloadsPopoverPresented, "Download popover should appear on download start")
+        let downloadedInvoice = state.downloads.items.first!
+        precondition(downloadedInvoice.filename == "26112000005659447726.pdf", downloadedInvoice.filename)
+        guard case let .completedToast(toastItem) = state.downloadsPopoverMode else {
+            preconditionFailure("Expected completed download toast popover after download finishes")
+        }
+        precondition(toastItem.id == downloadedInvoice.id && toastItem.filename == "26112000005659447726.pdf")
+        // 渲染真实完成提示小弹窗视图，验证无布局异常
+        let toastHost = NSHostingView(rootView: DownloadCompletedToastView(
+            item: toastItem,
+            onOpen: {},
+            onReveal: {},
+            onShowAll: {},
+            onDismiss: {}
+        ))
+        toastHost.frame = NSRect(x: 0, y: 0, width: 320, height: 140)
+        toastHost.layoutSubtreeIfNeeded()
+        // 等待自动消失
+        wait("completed download toast auto-dismisses") { state.downloadsPopoverMode == nil }
+
         precondition(state.closedTabs.isEmpty, "Transient download tab must not pollute closed tabs")
         precondition(state.selectedTabID == originTab.id, "Selection should return to previous tab")
         precondition(originTab.navigationError == nil)
-        let downloadedInvoice = state.downloads.items.first!
-        precondition(downloadedInvoice.filename == "26112000005659447726.pdf", downloadedInvoice.filename)
         let invoiceBytes = try Data(contentsOf: downloadedInvoice.fileURL)
         precondition(String(data: invoiceBytes, encoding: .utf8)?.hasPrefix("%PDF-1.4") == true)
 
-        // 场景 B：隐藏 iframe 触发带 UTF-8 filename* 的附件下载，宿主页面保持完整无报错
-        state.isDownloadsPopoverPresented = false
+        // 场景 B：隐藏 iframe 触发带 UTF-8 filename* 的附件下载，宿主页面保持完整无报错且提示正确文件名
         originTab.load(url("/iframe-host"))
         wait("iframe attachment completes") {
             state.downloads.items.contains { $0.filename == "发票.pdf" && $0.state == .completed }
         }
         wait("iframe host finishes") { !originTab.isLoading && originTab.url?.path == "/iframe-host" }
+        guard case let .completedToast(iframeToast) = state.downloadsPopoverMode else {
+            preconditionFailure("Expected completed download toast for iframe attachment")
+        }
+        precondition(iframeToast.filename == "发票.pdf", iframeToast.filename)
+        // 从完成小弹窗点工具栏下载按钮应切到完整下载面板并取消自动关闭
+        state.toggleDownloadsPopover()
+        precondition(state.downloadsPopoverMode == .panel)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.55))
+        precondition(state.downloadsPopoverMode == .panel, "Full downloads panel must not auto-dismiss")
         precondition(originTab.navigationError == nil)
         precondition(state.tabs.count == 1)
 
-        // 场景 C：已提交页面内同标签点击附件下载，不弹出“网页加载失败（Frame load interrupted）”，停留在原页
+        // 场景 C：已打开完整下载面板时同标签点击附件下载，不覆盖面板、不弹出“网页加载失败”
         let beforeCount = state.downloads.items.count
         originTab.webView?.load(URLRequest(url: url("/invoice-attachment?sameTab=1")))
         wait("same-tab attachment download completes") {
             state.downloads.items.count == beforeCount + 1 && state.downloads.items.first?.state == .completed
         }
         RunLoop.current.run(until: Date().addingTimeInterval(0.35))
+        precondition(state.downloadsPopoverMode == .panel, "Open downloads panel must stay open when another download completes")
+        state.dismissDownloadsPopover()
+        precondition(state.downloadsPopoverMode == nil)
         precondition(originTab.navigationError == nil, "Policy-interrupted download must not show error overlay")
         precondition(originTab.slowPageNotice == nil, "Download must not trigger slow-page warning")
         precondition(originTab.url?.path == "/iframe-host", "Same-tab download must preserve committed page")
@@ -178,7 +207,7 @@ struct TestAttachmentDownloadPolicy {
         precondition(originTab.navigationError == nil)
         precondition(originTab.slowPageNotice == nil, "Inline PDF must not trigger false slow-page notice")
 
-        // 场景 E：唯一空标签页直接打开附件链接（冷启动外部链接场景）→ 下载完成并退回起始页，无错误页
+        // 场景 E：唯一空标签页直接打开附件链接（冷启动外部链接场景）→ 下载完成弹出小提示并退回起始页
         let singleState = BrowserWindowState(isDemo: true, downloadsFolder: downloadDir)
         defer { singleState.handleWindowWillClose() }
         singleState.tabs[0].load(url("/invoice-attachment?single=1"))
@@ -188,7 +217,11 @@ struct TestAttachmentDownloadPolicy {
         precondition(singleState.tabs.count == 1)
         precondition(singleState.tabs[0].url == nil)
         precondition(singleState.tabs[0].navigationError == nil)
-        precondition(singleState.isDownloadsPopoverPresented)
+        if case let .completedToast(singleToast) = singleState.downloadsPopoverMode {
+            precondition(singleToast.filename.hasPrefix("26112000005659447726"))
+        } else {
+            preconditionFailure("Expected completed download toast on sole tab download")
+        }
 
         print("attachment-download-policy-tests=passed")
     }

@@ -113,6 +113,10 @@ final class BrowserWindowState: NSObject {
     func closeTab(_ id: UUID) {}
     func tabDidFinishNavigation(_ tab: BrowserTab) {}
     var startedDownloadTabIDs: [UUID] = []
+    func registerDownload(_ download: WKDownload, from tab: BrowserTab) {
+        download.delegate = downloads
+        tabDidStartDownload(tab)
+    }
     func tabDidStartDownload(_ tab: BrowserTab) {
         startedDownloadTabIDs.append(tab.id)
     }

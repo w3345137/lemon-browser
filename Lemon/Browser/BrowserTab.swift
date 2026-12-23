@@ -1177,14 +1177,12 @@ extension BrowserTab: WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
         dismissSlowPageNotice()
-        download.delegate = windowState?.downloads
-        windowState?.tabDidStartDownload(self)
+        windowState?.registerDownload(download, from: self)
     }
 
     func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
         dismissSlowPageNotice()
-        download.delegate = windowState?.downloads
-        windowState?.tabDidStartDownload(self)
+        windowState?.registerDownload(download, from: self)
     }
 }
 

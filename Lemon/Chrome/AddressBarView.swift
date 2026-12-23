@@ -63,7 +63,7 @@ private struct AddressBarContent: View {
                 HistoryPanel(state: state)
             }
 
-            Button { state.isDownloadsPopoverPresented.toggle() } label: {
+            Button { state.toggleDownloadsPopover() } label: {
                 DownloadToolbarIcon(
                     isActive: downloads.hasActiveDownloads,
                     progress: downloads.activeProgress
@@ -71,8 +71,39 @@ private struct AddressBarContent: View {
             }
             .buttonStyle(ToolbarIconButtonStyle())
             .help(downloads.hasActiveDownloads ? "下载中" : "下载")
-            .popover(isPresented: $state.isDownloadsPopoverPresented, arrowEdge: .top) {
-                DownloadsPanel(state: state)
+            .popover(
+                isPresented: Binding(
+                    get: { state.downloadsPopoverMode != nil },
+                    set: { presented in
+                        if !presented {
+                            state.dismissDownloadsPopover()
+                        }
+                    }
+                ),
+                arrowEdge: .top
+            ) {
+                switch state.downloadsPopoverMode {
+                case let .completedToast(item):
+                    DownloadCompletedToastView(
+                        item: item,
+                        onOpen: {
+                            state.dismissDownloadsPopover()
+                            downloads.open(item)
+                        },
+                        onReveal: {
+                            state.dismissDownloadsPopover()
+                            downloads.reveal(item)
+                        },
+                        onShowAll: {
+                            state.showDownloadsPopoverPanel()
+                        },
+                        onDismiss: {
+                            state.dismissDownloadsPopover()
+                        }
+                    )
+                case .panel, nil:
+                    DownloadsPanel(state: state)
+                }
             }
 
             Menu {

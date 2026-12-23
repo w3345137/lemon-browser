@@ -166,7 +166,9 @@ struct DownloadsPanel: View {
                 Button("暂停") { downloads.pause(item) }
                     .buttonStyle(.borderless)
             } else if item.state == .paused || item.state == .failed {
-                Button(downloads.canResume(item) ? "继续" : "重新下载") { downloads.retry(item) }
+                Button(downloads.canResume(item) ? "继续" : "重新下载") {
+                    downloads.retry(item, ownerWindowID: state.windowSessionID)
+                }
                     .buttonStyle(.borderless)
             } else if item.state == .completed {
                 Button("打开") { downloads.open(item) }
@@ -199,9 +201,9 @@ struct DownloadsPanel: View {
             }
             if item.state == .paused || item.state == .failed {
                 if downloads.canResume(item) {
-                    Button("继续下载") { downloads.retry(item) }
+                    Button("继续下载") { downloads.retry(item, ownerWindowID: state.windowSessionID) }
                 }
-                Button("重新下载") { downloads.retry(item, allowResume: false) }
+                Button("重新下载") { downloads.retry(item, allowResume: false, ownerWindowID: state.windowSessionID) }
             }
             Button("在 Finder 中显示") { downloads.reveal(item) }
             Divider()
@@ -221,6 +223,72 @@ struct DownloadsPanel: View {
         case .completed: "checkmark.circle"
         case .failed: "exclamationmark.circle"
         }
+    }
+}
+
+struct DownloadCompletedToastView: View {
+    let item: DownloadItem
+    let onOpen: () -> Void
+    let onReveal: () -> Void
+    let onShowAll: () -> Void
+    let onDismiss: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(.green)
+                    .padding(.top, 1)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("下载完成")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Text(item.filename)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                        .help(item.filename)
+                    if item.receivedBytes > 0 {
+                        Text(ByteCountFormatter.string(fromByteCount: item.receivedBytes, countStyle: .file))
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 20, height: 20)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help("关闭提示")
+                .accessibilityLabel("关闭下载完成提示")
+            }
+
+            HStack(spacing: 8) {
+                Button("打开", action: onOpen)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                Button("在访达中显示", action: onReveal)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                Spacer()
+                Button("全部下载", action: onShowAll)
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(14)
+        .frame(width: 300)
+        .background(.regularMaterial)
     }
 }
 
