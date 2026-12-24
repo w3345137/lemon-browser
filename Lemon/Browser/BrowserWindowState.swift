@@ -620,7 +620,8 @@ final class BrowserWindowState: NSObject, ObservableObject {
 
     func tryAutomaticCredentialFill(_ tab: BrowserTab) {
         guard !isPrivate, selectedTab === tab, !tab.isLoading, tab.navigationError == nil, let view = tab.webView,
-              let url = view.url, url.scheme == "https" else { return }
+              let url = view.url, url.scheme == "https",
+              !TencentMeetingPlaybackBridge.isLivePage(url) else { return }
         let preferred = isDemo ? [:] : UserDefaults.standard.dictionary(forKey: "preferredFillAccounts") as? [String: String] ?? [:]
         guard automaticFillInFlight.insert(tab.id).inserted else {
             automaticFillPending.insert(tab.id)

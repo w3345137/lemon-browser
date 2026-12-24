@@ -104,6 +104,34 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable {
     private(set) var tencentLivePlaybackMode = ""
     private var pageDialog: PageDialogPresenter?
 
+    /// 从腾讯会议直播页被动观测到的 HLS（.m3u8）流地址，首个优先视为主清单。
+    @Published private(set) var detectedLiveStreamURLs: [URL] = []
+    /// 当前标签页接管中的原生 AVPlayer 低功耗控制器；非空时 PageStage 展示原生播放视图。
+    @Published private(set) var nativeLivePlayer: NativeLivePlayerController?
+    /// “刷新流地址”时短暂回到网页自动填密并拉取新流，拿到新流后自动切回原生播放。
+    @Published private(set) var isReacquiringLiveStream = false
+    @Published var nativeLivePlayerNotice: String?
+    private var reacquireAudioOnlyPreference = false
+    private var pendingTencentRoomPassword: (roomKey: String, password: String)?
+    private var privateTencentRoomPasswords: [String: String] = [:]
+    private var hasAttemptedTencentPasswordFill = false
+    private var livePasswordStore: TencentLivePasswordStore = .shared
+
+    var isNativeLivePlayerActive: Bool {
+        nativeLivePlayer != nil
+    }
+
+    var canEnterNativeLivePlayer: Bool {
+        !isNativeLivePlayerActive
+            && !detectedLiveStreamURLs.isEmpty
+            && TencentMeetingPlaybackBridge.isLivePage(url)
+    }
+
+    var hasSavedTencentLivePassword: Bool {
+        guard let roomKey = TencentMeetingPlaybackBridge.liveRoomKey(for: url) else { return false }
+        return savedTencentLivePassword(forRoomKey: roomKey) != nil
+    }
+
     weak var windowState: BrowserWindowState?
 
     init(isPrivate: Bool, startURL: URL? = nil, loadsImmediately: Bool = true, dataStore: WKWebsiteDataStore? = nil) {
@@ -129,6 +157,7 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable {
     }
 
     func resetToStartPageAfterDownload() {
+        stopNativeLivePlayer()
         dismissPageDialog()
         dismissSlowPageNotice()
         failedRequest = nil
@@ -250,8 +279,18 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable {
     }
 
     func reload() {
+        if let player = nativeLivePlayer {
+            if case .failed = player.state {
+                exitNativeLivePlayer(reacquireAndReturn: true)
+            } else {
+                player.reconnect()
+            }
+            return
+        }
         resetContentBlockingBypass()
         savedScrollPosition = nil
+        hasAttemptedTencentPasswordFill = false
+        detectedLiveStreamURLs.removeAll()
         // 崩溃占位上的“重新载入”和菜单 ⌘R 走同一条路径；崩溃后
         // webView.reload() 会让 WebKit 重新拉起 WebContent 进程。
         webContentDidCrash = false
@@ -320,6 +359,7 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable {
         didSet {
             guard isAudioMuted != oldValue else { return }
             applyTabMuteToPage()
+            nativeLivePlayer?.setMuted(isAudioMuted)
         }
     }
 
@@ -642,6 +682,15 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable {
     }
 
     func load(_ destination: URL) {
+        if nativeLivePlayer != nil {
+            stopNativeLivePlayer()
+        }
+        if !TencentMeetingPlaybackBridge.isLivePage(destination) {
+            isReacquiringLiveStream = false
+            nativeLivePlayerNotice = nil
+        }
+        detectedLiveStreamURLs.removeAll()
+        hasAttemptedTencentPasswordFill = false
         resetContentBlockingBypass()
         hasStartedNavigation = true
         lastAccessedAt = Date()
@@ -936,6 +985,7 @@ final class BrowserTab: NSObject, ObservableObject, Identifiable {
 
     func tearDown() {
         lifecycleState = .discarded
+        stopNativeLivePlayer()
         dismissPageDialog()
         releaseWebView()
     }
@@ -1011,6 +1061,8 @@ extension BrowserTab: WKNavigationDelegate {
         isContentBlocked = false
         mainFrameMIMEType = nil
         navigationRevision = UUID()
+        hasAttemptedTencentPasswordFill = false
+        detectedLiveStreamURLs.removeAll()
         resetCredentialFrames()
         dismissSlowPageNotice()
         recoveryRequest = pendingRequest
@@ -1529,25 +1581,20 @@ extension BrowserTab {
         }
         if message.name == TencentMeetingPlaybackBridge.handlerName {
             guard TencentMeetingPlaybackBridge.isLivePage(webView?.url ?? url),
-                  let body = message.body as? [String: Any],
-                  let phase = body["phase"] as? String else { return }
-            if let mode = body["mode"] as? String,
-               !mode.isEmpty,
-               mode != tencentLivePlaybackMode {
-                tencentLivePlaybackMode = mode
-                tencentMeetingPlaybackLog.info("Playback mode: \(mode, privacy: .public)")
-            }
-            if TencentMeetingPlaybackBridge.keepsProcessActive(phase: phase) {
-                beginTencentLiveActivity()
-            } else {
-                endTencentLiveActivity()
-            }
+                  let body = message.body as? [String: Any] else { return }
+            handleTencentMeetingMessage(body)
             return
         }
         guard message.name == CredentialBridge.handlerName,
               let body = message.body as? [String: Any],
               let type = body["type"] as? String,
               let origin = body["origin"] as? String else { return }
+        // 腾讯会议直播页的房间密码由 TencentMeetingPlaybackBridge 静默按直播间管理，
+        // 不进入通用密码保存/弹窗流程。
+        if message.frameInfo.isMainFrame,
+           TencentMeetingPlaybackBridge.isLivePage(webView?.url ?? url) {
+            return
+        }
         // The body's origin is page-controlled. Verify WebKit's frame identity.
         let frameOrigin = message.frameInfo.securityOrigin
         var frameComponents = URLComponents()
@@ -1648,9 +1695,11 @@ private extension BrowserTab {
 
     func beginTencentLiveActivity() {
         guard tencentLiveActivity == nil else { return }
+        // 仅在缓冲/卡顿恢复阶段防止 App Nap 冻结定时重试；不使用 latencyCritical，
+        // 避免无谓拉高 CPU 调度频率和电池消耗。
         tencentLiveActivity = ProcessInfo.processInfo.beginActivity(
-            options: [.userInitiated, .latencyCritical],
-            reason: "腾讯会议直播播放与缓冲恢复"
+            options: [.userInitiatedAllowingIdleSystemSleep],
+            reason: "腾讯会议直播缓冲恢复"
         )
     }
 
@@ -1658,6 +1707,238 @@ private extension BrowserTab {
         guard let activity = tencentLiveActivity else { return }
         ProcessInfo.processInfo.endActivity(activity)
         tencentLiveActivity = nil
+    }
+
+    func handleTencentMeetingMessage(_ body: [String: Any]) {
+        let messageType = body["type"] as? String ?? "mediaPhase"
+        let currentURL = webView?.url ?? url
+        switch messageType {
+        case "streamURL":
+            guard let raw = body["url"] as? String,
+                  let streamURL = TencentMeetingPlaybackBridge.validatedHLSStreamURL(raw) else { return }
+            let priority = body["priority"] as? String ?? "explicit"
+            if !detectedLiveStreamURLs.contains(streamURL) {
+                if priority == "explicit" {
+                    detectedLiveStreamURLs.insert(streamURL, at: 0)
+                } else {
+                    detectedLiveStreamURLs.append(streamURL)
+                }
+                tencentMeetingPlaybackLog.notice("Detected playable live stream (priority=\(priority, privacy: .public), total=\(self.detectedLiveStreamURLs.count))")
+            }
+            if let roomKey = TencentMeetingPlaybackBridge.liveRoomKey(for: currentURL) {
+                commitPendingTencentRoomPasswordIfMatching(roomKey: roomKey)
+            }
+            if isReacquiringLiveStream && !isNativeLivePlayerActive {
+                let audioOnly = reacquireAudioOnlyPreference
+                isReacquiringLiveStream = false
+                enterNativeLivePlayer(audioOnly: audioOnly)
+            }
+
+        case "passwordPromptVisible":
+            guard !hasAttemptedTencentPasswordFill,
+                  let view = webView,
+                  let roomKey = TencentMeetingPlaybackBridge.liveRoomKey(for: currentURL),
+                  let savedPassword = savedTencentLivePassword(forRoomKey: roomKey) else { return }
+            hasAttemptedTencentPasswordFill = true
+            let revision = navigationRevision
+            let script = """
+                return typeof window.__lemonFillTencentLivePassword === 'function'
+                    ? !!window.__lemonFillTencentLivePassword(password)
+                    : false;
+                """
+            view.callAsyncJavaScript(
+                script,
+                arguments: ["password": savedPassword],
+                in: nil,
+                in: .page
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.navigationRevision == revision else { return }
+                    tencentMeetingPlaybackLog.notice("Auto-filled remembered live room password")
+                }
+            }
+
+        case "passwordSubmitted":
+            guard let password = body["password"] as? String,
+                  !password.isEmpty,
+                  let roomKey = TencentMeetingPlaybackBridge.liveRoomKey(for: currentURL) else { return }
+            pendingTencentRoomPassword = (roomKey, password)
+
+        case "passwordConfirmed":
+            guard let roomKey = TencentMeetingPlaybackBridge.liveRoomKey(for: currentURL) else { return }
+            if let password = body["password"] as? String, !password.isEmpty {
+                saveTencentLivePassword(password, forRoomKey: roomKey)
+                pendingTencentRoomPassword = nil
+            } else {
+                commitPendingTencentRoomPasswordIfMatching(roomKey: roomKey)
+            }
+
+        case "passwordRejected":
+            pendingTencentRoomPassword = nil
+            if let roomKey = TencentMeetingPlaybackBridge.liveRoomKey(for: currentURL) {
+                removeSavedTencentLivePassword(forRoomKey: roomKey)
+            }
+            if isReacquiringLiveStream {
+                isReacquiringLiveStream = false
+            }
+
+        case "passwordAutoFilled":
+            break
+
+        default:
+            guard let phase = body["phase"] as? String else { return }
+            if let mode = body["mode"] as? String,
+               !mode.isEmpty,
+               mode != tencentLivePlaybackMode {
+                tencentLivePlaybackMode = mode
+                tencentMeetingPlaybackLog.info("Playback mode: \(mode, privacy: .public)")
+            }
+            if phase == "playing",
+               let roomKey = TencentMeetingPlaybackBridge.liveRoomKey(for: currentURL) {
+                commitPendingTencentRoomPasswordIfMatching(roomKey: roomKey)
+            }
+            if TencentMeetingPlaybackBridge.keepsProcessActive(phase: phase) {
+                beginTencentLiveActivity()
+            } else {
+                endTencentLiveActivity()
+            }
+        }
+    }
+
+    func savedTencentLivePassword(forRoomKey roomKey: String) -> String? {
+        if isPrivate || windowState?.isDemo == true {
+            return privateTencentRoomPasswords[roomKey]
+        }
+        return livePasswordStore.password(forRoomKey: roomKey)
+    }
+
+    func saveTencentLivePassword(_ password: String, forRoomKey roomKey: String) {
+        if isPrivate || windowState?.isDemo == true {
+            privateTencentRoomPasswords[roomKey] = password
+            objectWillChange.send()
+            return
+        }
+        livePasswordStore.save(password: password, forRoomKey: roomKey)
+        objectWillChange.send()
+    }
+
+    func removeSavedTencentLivePassword(forRoomKey roomKey: String) {
+        privateTencentRoomPasswords.removeValue(forKey: roomKey)
+        if !isPrivate && windowState?.isDemo != true {
+            livePasswordStore.remove(forRoomKey: roomKey)
+        }
+        objectWillChange.send()
+    }
+
+    func commitPendingTencentRoomPasswordIfMatching(roomKey: String) {
+        guard let pending = pendingTencentRoomPassword,
+              pending.roomKey == roomKey else { return }
+        pendingTencentRoomPassword = nil
+        saveTencentLivePassword(pending.password, forRoomKey: roomKey)
+    }
+
+    func suspendWebViewForNativePlayer() {
+        guard webView != nil else { return }
+        let keptStreams = detectedLiveStreamURLs
+        let keptPlayer = nativeLivePlayer
+        releaseWebView()
+        detectedLiveStreamURLs = keptStreams
+        nativeLivePlayer = keptPlayer
+        keptPlayer?.webPageSuspended = true
+        if let keptPlayer {
+            let audible = keptPlayer.state == .playing && !isAudioMuted
+            mediaAudibilityDidChange(source: "native", audible: audible, documentID: "native")
+        }
+        windowState?.tabWebViewDidChange(self)
+    }
+
+    func stopNativeLivePlayer() {
+        guard let player = nativeLivePlayer else { return }
+        player.stop()
+        nativeLivePlayer = nil
+        mediaAudibilityDidChange(source: "native", audible: false, documentID: "native")
+        windowState?.tabWebViewDidChange(self)
+    }
+}
+
+extension BrowserTab {
+    func forgetSavedTencentLivePassword() {
+        guard let roomKey = TencentMeetingPlaybackBridge.liveRoomKey(for: url) else { return }
+        removeSavedTencentLivePassword(forRoomKey: roomKey)
+    }
+
+    func enterNativeLivePlayer(audioOnly: Bool = false) {
+        guard !isNativeLivePlayerActive,
+              !detectedLiveStreamURLs.isEmpty else { return }
+        nativeLivePlayerNotice = nil
+        let streams = detectedLiveStreamURLs
+        let liveTitle = title
+        let userAgent = webView?.customUserAgent ?? TencentMeetingPlaybackBridge.chromeCompatibleUserAgent
+        let referer = url?.absoluteString ?? "https://meeting.tencent.com/"
+        let headers = [
+            "Referer": referer,
+            "Origin": "https://meeting.tencent.com",
+            "User-Agent": userAgent
+        ]
+        let cookieStore = webView?.configuration.websiteDataStore.httpCookieStore
+
+        // 先暂停网页媒体，避免原生播放器握手期间出现双音轨重叠。
+        webView?.pauseAllMediaPlayback {}
+        endTencentLiveActivity()
+
+        let controller = NativeLivePlayerController()
+        nativeLivePlayer = controller
+        windowState?.tabWebViewDidChange(self)
+
+        let launch: ([HTTPCookie]) -> Void = { [weak self, weak controller] cookies in
+            guard let self, let controller, self.nativeLivePlayer === controller else { return }
+            controller.start(
+                streamURLs: streams,
+                headers: headers,
+                cookies: cookies,
+                title: liveTitle,
+                muted: self.isAudioMuted,
+                audioOnly: audioOnly,
+                onReady: { [weak self, weak controller] in
+                    guard let self, let controller, self.nativeLivePlayer === controller else { return }
+                    self.suspendWebViewForNativePlayer()
+                },
+                onFailedBeforeReady: { [weak self, weak controller] reason in
+                    guard let self, let controller, self.nativeLivePlayer === controller else { return }
+                    self.stopNativeLivePlayer()
+                    self.nativeLivePlayerNotice = "未能切入原生低功耗播放器（\(reason)），已保留原网页。"
+                },
+                onAudibilityChanged: { [weak self, weak controller] audible in
+                    guard let self, let controller, self.nativeLivePlayer === controller else { return }
+                    self.mediaAudibilityDidChange(source: "native", audible: audible, documentID: "native")
+                }
+            )
+        }
+
+        if let cookieStore {
+            cookieStore.getAllCookies { cookies in
+                DispatchQueue.main.async {
+                    launch(cookies)
+                }
+            }
+        } else {
+            launch([])
+        }
+    }
+
+    func exitNativeLivePlayer(reacquireAndReturn: Bool = false) {
+        let wasAudioOnly = nativeLivePlayer?.isAudioOnly ?? false
+        stopNativeLivePlayer()
+        nativeLivePlayerNotice = nil
+        isReacquiringLiveStream = reacquireAndReturn
+        reacquireAudioOnlyPreference = wasAudioOnly
+        if let currentURL = url {
+            if webView == nil {
+                load(currentURL)
+            } else if reacquireAndReturn {
+                reload()
+            }
+        }
     }
 }
 

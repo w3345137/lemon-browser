@@ -38,6 +38,7 @@ TAB_HARNESS=(
   "$project_root/Lemon/Browser/MediaAudibilityBridge.swift"
   "$project_root/Lemon/Browser/ExternalApplicationPolicy.swift"
   "$project_root/Lemon/Browser/TencentMeetingPlaybackBridge.swift" \
+  "$project_root/Lemon/Browser/NativeLivePlayerController.swift" \
   "$project_root/Lemon/Browser/WangfeiPlaybackBridge.swift"
 )
 
@@ -50,6 +51,7 @@ LIVE_HARNESS=(
   "$project_root/Lemon/Browser/MediaAudibilityBridge.swift"
   "$project_root/Lemon/Browser/ExternalApplicationPolicy.swift"
   "$project_root/Lemon/Browser/TencentMeetingPlaybackBridge.swift" \
+  "$project_root/Lemon/Browser/NativeLivePlayerController.swift" \
   "$project_root/Lemon/Browser/WangfeiPlaybackBridge.swift"
   "$project_root/Lemon/Security/CredentialBridge.swift"
   "$project_root/Lemon/Security/CredentialStore.swift"
@@ -210,6 +212,7 @@ run_test TestDownloadIntegrity \
   "$project_root/Lemon/Browser/MediaAudibilityBridge.swift" \
   "$project_root/Lemon/Browser/ExternalApplicationPolicy.swift" \
   "$project_root/Lemon/Browser/TencentMeetingPlaybackBridge.swift" \
+  "$project_root/Lemon/Browser/NativeLivePlayerController.swift" \
   "$project_root/Lemon/Browser/WangfeiPlaybackBridge.swift"
 
 run_test TestDownloadStore \
@@ -222,6 +225,7 @@ run_test TestDownloadStore \
   "$project_root/Lemon/Browser/MediaAudibilityBridge.swift" \
   "$project_root/Lemon/Browser/ExternalApplicationPolicy.swift" \
   "$project_root/Lemon/Browser/TencentMeetingPlaybackBridge.swift" \
+  "$project_root/Lemon/Browser/NativeLivePlayerController.swift" \
   "$project_root/Lemon/Browser/WangfeiPlaybackBridge.swift"
 
 run_test TestDownloadLive \
@@ -234,6 +238,7 @@ run_test TestDownloadLive \
   "$project_root/Lemon/Browser/MediaAudibilityBridge.swift" \
   "$project_root/Lemon/Browser/ExternalApplicationPolicy.swift" \
   "$project_root/Lemon/Browser/TencentMeetingPlaybackBridge.swift" \
+  "$project_root/Lemon/Browser/NativeLivePlayerController.swift" \
   "$project_root/Lemon/Browser/WangfeiPlaybackBridge.swift"
 
 run_test TestSessionCookieVault \
@@ -262,7 +267,8 @@ run_test TestExternalApplicationPolicy \
 
 run_test TestTencentMeetingPlayback \
   "$project_root/Scripts/TestTencentMeetingPlayback.swift" \
-  "$project_root/Lemon/Browser/TencentMeetingPlaybackBridge.swift"
+  "$project_root/Lemon/Browser/TencentMeetingPlaybackBridge.swift" \
+  "$project_root/Lemon/Browser/NativeLivePlayerController.swift"
 
 run_test TestWangfeiPlayback \
   "$project_root/Scripts/TestWangfeiPlayback.swift" \
@@ -275,6 +281,7 @@ run_test TestWebViewStack \
   "$project_root/Lemon/Browser/MediaAudibilityBridge.swift" \
   "$project_root/Lemon/Browser/ExternalApplicationPolicy.swift" \
   "$project_root/Lemon/Browser/TencentMeetingPlaybackBridge.swift" \
+  "$project_root/Lemon/Browser/NativeLivePlayerController.swift" \
   "$project_root/Lemon/Browser/WangfeiPlaybackBridge.swift"
 
 if [ "$failures" -gt 0 ]; then

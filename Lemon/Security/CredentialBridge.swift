@@ -211,7 +211,11 @@ enum CredentialBridge {
     }
 
     static let captureScript = WKUserScript(
-        source: #"(() => {"# + "\n" + sharedDOMHelpersSource + #"""
+        source: #"(() => {"# + "\n" + #"""
+          if (location.protocol === 'https:' &&
+              location.hostname.toLowerCase() === 'meeting.tencent.com' &&
+              /^\/live(?:\/|$)/i.test(location.pathname)) return;
+        """# + "\n" + sharedDOMHelpersSource + #"""
 
           const send = (payload) => {
             try { window.webkit.messageHandlers.lemonCredentials.postMessage(payload); } catch (_) {}

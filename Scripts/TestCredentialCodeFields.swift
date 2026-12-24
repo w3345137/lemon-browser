@@ -95,6 +95,22 @@ struct TestCredentialCodeFields {
         _ = try await view.evaluateJavaScript("document.querySelector('[name=authcode]').autocomplete='one-time-code';document.querySelector('[name=authcode]').value=''")
         let otpFilled = try await view.evaluateJavaScript("window.__lemonPerformFill('fixture-user','fixture-password')")
         precondition(otpFilled as? Bool == false)
+
+        // 腾讯会议直播页密码由专用直播桥静默管理，通用凭据捕获不得弹窗询问保存。
+        messages.submissions.removeAll()
+        messages.readyCount = 0
+        view.loadHTMLString("""
+        <div><input id="livepwd" type="password" placeholder="请输入4-6位数字密码" value="246810">
+        <button id="liveok" type="button">确定</button></div>
+        """, baseURL: URL(string: "https://meeting.tencent.com/live/13947538141511876465"))
+        for _ in 0..<40 {
+            if (try? await view.evaluateJavaScript("!!document.getElementById('liveok')")) as? Bool == true { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        _ = try await view.evaluateJavaScript("document.getElementById('liveok').click()")
+        try await Task.sleep(nanoseconds: 350_000_000)
+        precondition(messages.submissions.isEmpty, "Tencent Meeting live pages must never trigger generic save-password prompts")
+
         print("credential-code-fields-tests=passed")
     }
 }

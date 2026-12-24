@@ -223,7 +223,43 @@ private struct AddressBarContent: View {
                 .buttonStyle(.plain)
             }
 
-            if let tab = state.selectedTab, tab.hasLoadedPage, !state.isAddressEditing {
+            if tab.hasLoadedPage, !state.isAddressEditing {
+                if tab.isNativeLivePlayerActive {
+                    Button {
+                        tab.exitNativeLivePlayer(reacquireAndReturn: false)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "leaf.fill")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text("省电中")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .foregroundStyle(Color.green)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.green.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("当前为原生低功耗播放（网页进程已释放），点击返回原网页")
+                } else if tab.canEnterNativeLivePlayer {
+                    Button {
+                        tab.enterNativeLivePlayer(audioOnly: false)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "leaf.fill")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text("省电播放")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .foregroundStyle(Color.green)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.green.opacity(0.12), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("切换原生 AVPlayer 硬件解码播放并释放网页进程，显著降低耗电")
+                }
+
                 let siteCredentials = tab.credentialScopes.flatMap { credentialStore.credentials(forScope: $0) }
                 if !siteCredentials.isEmpty {
                     Menu {
@@ -606,6 +642,17 @@ private struct SiteInformationPanel: View {
                     }
                 } else {
                     Text(state.isDemo ? "空白资料窗口关闭后不保留登录状态" : "无痕窗口关闭后不保留登录状态").foregroundStyle(.secondary)
+                }
+                if tab.hasSavedTencentLivePassword {
+                    HStack {
+                        Text("已记住本场直播密码（刷新自动填入）")
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("忘记") {
+                            tab.forgetSavedTencentLivePassword()
+                        }
+                        .buttonStyle(.link)
+                    }
                 }
             }
             .font(.system(size: 11.5))

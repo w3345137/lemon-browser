@@ -27,6 +27,7 @@ struct BrowserWindowView: View {
             Divider().opacity(0.28)
             BookmarkStorageNotice(store: state.bookmarks)
             if let tab = state.selectedTab { SlowPageNotice(tab: tab) }
+            if let tab = state.selectedTab { NativeLivePlayerNoticeBanner(tab: tab) }
             if let notice = state.credentialNotice {
                 HStack(spacing: 10) {
                     Image(systemName: "info.circle")
@@ -242,6 +243,28 @@ private struct SlowPageNotice: View {
     }
 }
 
+private struct NativeLivePlayerNoticeBanner: View {
+    @ObservedObject var tab: BrowserTab
+    var body: some View {
+        if let notice = tab.nativeLivePlayerNotice {
+            HStack(spacing: 10) {
+                Image(systemName: "leaf")
+                    .foregroundStyle(.secondary)
+                Text(notice).font(.system(size: 12)).fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                Button { tab.nativeLivePlayerNotice = nil } label: {
+                    Image(systemName: "xmark")
+                }
+                .buttonStyle(.plain)
+                .help("关闭提示")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Color(nsColor: .controlBackgroundColor))
+        }
+    }
+}
+
 private struct NavigationFailureNotice: View {
     @ObservedObject var tab: BrowserTab
     var body: some View {
@@ -286,6 +309,8 @@ private struct PageStage: View {
 
             if let tab = state.selectedTab, tab.webContentDidCrash {
                 CrashedPageOverlay(tab: tab)
+            } else if let tab = state.selectedTab, let controller = tab.nativeLivePlayer {
+                NativeLivePlayerView(tab: tab, controller: controller)
             } else if state.selectedTab?.isStartPage != false || state.selectedTab?.webView == nil {
                 StartPageView(state: state)
             }
